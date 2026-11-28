@@ -1,16 +1,17 @@
 // splitwide
 //
-// Shows the virtual monitors of Virtual Display Driver (hwid MTT1337) side by side on the
-// physical ultrawide (hwid XMI3446) using a topmost fullscreen window there. The physical
-// monitor stays part of the desktop (Windows 11 Pro can't remove it), so the cursor is
-// clipped away from it and stray windows that land on it are moved back.
+// Shows two virtual monitors of Virtual Display Driver (hwid MTT1337) side by side (or one above
+// the other on a portrait monitor) on a physical monitor (any; first run picks an ultrawide) using
+// a topmost fullscreen window there. The physical monitor stays part of the desktop (Windows 11
+// Pro can't remove it), so the cursor is clipped away from it and stray windows that land on it
+// are moved back.
 //
 //   splitwide.exe            tray app (default). Click icon = toggle split mode.
 //   splitwide.exe --stats    tray app + FPS stats in the log
-//   splitwide.exe --layout   only apply split layout   [others][VDD left][VDD right][ultrawide]
+//   splitwide.exe --layout   only apply split layout   (virtual monitors in place of the target)
 //   splitwide.exe --restore  only apply normal layout  (Mi primary, virtual detached)
 //   splitwide.exe --list     list monitors
-//   splitwide.exe --setup    installer step (admin): create config.ini (auto-detects the ultrawide
+//   splitwide.exe --setup    installer step (admin): create config.ini (auto-detects the monitor
 //                            on first run), write vdd_settings.xml, restart the VDD devices
 //   splitwide.exe --mode \\.\DISPLAYn WxH rotDeg X,Y
 //
@@ -63,53 +64,75 @@ static std::string Narrow(const std::wstring& w);
 
 // ---------------------------------------------------------------- config.ini (next to the exe)
 
-// The physical ultrawide found on first run (see DetectTarget, defined with the monitor code).
+// A physical monitor that can be split (see DetectTarget / TargetFromMon with the monitor code).
 struct Detected {
-    std::wstring hwid;     // model id from the monitor interface path, e.g. XMI3446
+    std::wstring hwid;     // id matched against the monitor interface path, e.g. XMI3446
     std::wstring adapter;  // GPU it is connected to
     int w = 0, h = 0, hz = 0;
 };
 static bool DetectTarget(Detected& out);
 
-static bool PresetOk(int total, int left) {
-    int right = total - left;
-    return left >= 320 && right >= 320 && left % 8 == 0 && right % 8 == 0;
+// A landscape monitor is split into left + right, a portrait one into top + bottom.
+// Preset value = size of the first (left/top) part along the split axis.
+static bool PresetOk(int total, int first) {
+    int second = total - first;
+    return first >= 320 && second >= 320 && first % 8 == 0 && second % 8 == 0;
 }
 
-// 16:9 + rest, 2/3 + 1/3, halves, rest + 16:9 (left width of each; duplicates/invalid dropped)
-static std::vector<int> DefaultPresetWidths(int total, int height) {
-    int wide = height * 16 / 9 / 8 * 8;
+// 16:9 part + rest, 2/3 + 1/3, halves, rest + 16:9 part (duplicates/invalid dropped)
+static std::vector<int> DefaultPresets(int w, int h) {
+    bool vertical = h > w;
+    int total = vertical ? h : w;
+    int wide = (vertical ? w * 9 / 16 : h * 16 / 9) / 8 * 8;  // part with a 16:9 aspect ratio
     std::vector<int> out;
-    for (int w : {wide, total * 2 / 3 / 8 * 8, total / 2 / 8 * 8, total - wide})
-        if (PresetOk(total, w) && std::find(out.begin(), out.end(), w) == out.end()) out.push_back(w);
+    for (int v : {wide, total * 2 / 3 / 8 * 8, total / 2 / 8 * 8, total - wide})
+        if (PresetOk(total, v) && std::find(out.begin(), out.end(), v) == out.end()) out.push_back(v);
     return out;
 }
 
+static std::wstring PresetName(int total, int first) {
+    return std::to_wstring(first) + L" + " + std::to_wstring(total - first);
+}
+
 static std::wstring DefaultConfigText(const Detected& d) {
-    std::vector<int> widths = DefaultPresetWidths(d.w, d.h);
-    auto name = [&](int w) { return std::to_wstring(w) + L" + " + std::to_wstring(d.w - w); };
+    int total = d.h > d.w ? d.h : d.w;
+    std::vector<int> presets = DefaultPresets(d.w, d.h);
     std::wstring s =
         L"; Splitwide. После правки: меню в трее -> «Перечитать config.ini».\r\n"
-        L"; Удалите этот файл, чтобы монитор определился заново при следующем запуске.\r\n"
+        L"; Монитор выбирается в меню трея; удалите этот файл, чтобы он определился заново.\r\n"
         L"\r\n"
         L"[general]\r\n"
         L"; часть Hardware ID виртуальных мониторов (Virtual Display Driver) и физического монитора\r\n"
         L"source_hwid=MTT1337\r\n"
         L"target_hwid=" + d.hwid + L"\r\n"
-        L"; разрешение физического монитора\r\n"
+        L"; разрешение физического монитора (с учётом поворота)\r\n"
         L"target_width=" + std::to_wstring(d.w) + L"\r\n"
         L"height=" + std::to_wstring(d.h) + L"\r\n"
         L"; частота виртуальных мониторов (пишется в vdd_settings.xml)\r\n"
         L"refresh=" + std::to_wstring(d.hz) + L"\r\n"
         L"vdd_settings=C:\\VirtualDisplayDriver\\vdd_settings.xml\r\n"
         L"; активный пресет (имя из [presets]); меняется из меню трея\r\n"
-        L"preset=" + (widths.empty() ? L"" : name(widths[0])) + L"\r\n"
+        L"preset=" + (presets.empty() ? L"" : PresetName(total, presets[0])) + L"\r\n"
         L"\r\n"
         L"[presets]\r\n"
-        L"; имя = ширина ЛЕВОГО монитора; правый = target_width - левый. Левый - основной (панель задач).\r\n"
-        L"; Ширины должны делиться на 8 и быть не меньше 320.\r\n";
-    for (int w : widths) s += name(w) + L"=" + std::to_wstring(w) + L"\r\n";
+        L"; Горизонтальный монитор делится на левый + правый, вертикальный - на верхний + нижний.\r\n"
+        L"; имя = размер ПЕРВОГО (левого/верхнего) монитора; второй = остаток. Первый - основной.\r\n"
+        L"; Размеры должны делиться на 8 и быть не меньше 320.\r\n";
+    for (int v : presets) s += PresetName(total, v) + L"=" + std::to_wstring(v) + L"\r\n";
     return s;
+}
+
+// UTF-16LE so the *PrivateProfile* APIs keep Cyrillic intact
+static bool WriteConfigFile(const std::wstring& path, const std::wstring& text, bool overwrite) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, overwrite ? CREATE_ALWAYS : CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD n;
+    WORD bom = 0xFEFF;
+    BOOL ok = WriteFile(f, &bom, 2, &n, nullptr) &&
+              WriteFile(f, text.c_str(), DWORD(text.size() * sizeof(wchar_t)), &n, nullptr);
+    CloseHandle(f);
+    return ok;
 }
 
 struct Config {
@@ -118,14 +141,18 @@ struct Config {
     int targetW = 3440, height = 1440, refresh = 144;
     std::wstring vddSettings = L"C:\\VirtualDisplayDriver\\vdd_settings.xml";
     std::wstring preset;
-    std::vector<std::pair<std::wstring, int>> presets;  // name -> left width
+    std::vector<std::pair<std::wstring, int>> presets;  // name -> first part size
 
-    int LeftW() const {
+    bool Vertical() const { return height > targetW; }
+    int Total() const { return Vertical() ? height : targetW; }
+    int First() const {
         for (auto& p : presets)
             if (p.first == preset) return p.second;
-        return presets.empty() ? targetW / 2 : presets[0].second;
+        return presets.empty() ? Total() / 2 : presets[0].second;
     }
-    int RightW() const { return targetW - LeftW(); }
+    int Second() const { return Total() - First(); }
+    // desktop size of a virtual monitor whose size along the split axis is `part`
+    SIZE PartSize(int part) const { return Vertical() ? SIZE{targetW, part} : SIZE{part, height}; }
 } g_cfg;
 
 static std::wstring Trim(std::wstring s) {
@@ -148,19 +175,10 @@ static void LoadConfig() {
         Detected d;
         g_cfg = c;  // DetectTarget needs sourceHwid to skip the virtual monitors
         if (DetectTarget(d)) {
-            Log("detected ultrawide %s %dx%d@%d on %s", Narrow(d.hwid).c_str(), d.w, d.h, d.hz,
-                Narrow(d.adapter).c_str());
-            std::wstring text = DefaultConfigText(d);
-            HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (f != INVALID_HANDLE_VALUE) {  // UTF-16LE so the *PrivateProfile* APIs keep Cyrillic intact
-                DWORD n;
-                WORD bom = 0xFEFF;
-                WriteFile(f, &bom, 2, &n, nullptr);
-                WriteFile(f, text.c_str(), DWORD(text.size() * sizeof(wchar_t)), &n, nullptr);
-                CloseHandle(f);
-            }
+            Log("detected monitor %s %dx%d@%d on %s", Narrow(d.hwid).c_str(), d.w, d.h, d.hz, Narrow(d.adapter).c_str());
+            WriteConfigFile(c.path, DefaultConfigText(d), false);
         } else {
-            Log("no ultrawide monitor found (aspect >= 21:10), config.ini not created");
+            Log("no physical monitor found, config.ini not created");
             c.targetHwid.clear();
         }
     }
@@ -185,22 +203,24 @@ static void LoadConfig() {
         auto eq = line.find(L'=');
         if (line.empty() || line[0] == L';' || eq == std::wstring::npos) continue;
         std::wstring name = Trim(line.substr(0, eq));
-        int w = _wtoi(line.c_str() + eq + 1), r = c.targetW - w;
-        if (!PresetOk(c.targetW, w)) {
-            Log("preset '%s' skipped: widths %d + %d must be >= 320 and divisible by 8", Narrow(name).c_str(), w, r);
+        int v = _wtoi(line.c_str() + eq + 1);
+        if (!PresetOk(c.Total(), v)) {
+            Log("preset '%s' skipped: sizes %d + %d must be >= 320 and divisible by 8", Narrow(name).c_str(), v,
+                c.Total() - v);
             continue;
         }
-        c.presets.push_back({name, w});
+        c.presets.push_back({name, v});
     }
     if (c.presets.empty()) {
-        int half = c.targetW / 2 / 8 * 8;
-        c.presets.push_back({std::to_wstring(half) + L" + " + std::to_wstring(c.targetW - half), half});
+        int half = c.Total() / 2 / 8 * 8;
+        c.presets.push_back({PresetName(c.Total(), half), half});
     }
     bool found = false;
     for (auto& p : c.presets) found |= p.first == c.preset;
     if (!found) c.preset = c.presets[0].first;
     g_cfg = c;
-    Log("config: %s, preset '%s' = %d + %d", Narrow(c.path).c_str(), Narrow(c.preset).c_str(), c.LeftW(), c.RightW());
+    Log("config: %s, %s, preset '%s' = %d + %d", Narrow(c.path).c_str(), c.Vertical() ? "top+bottom" : "left+right",
+        Narrow(c.preset).c_str(), c.First(), c.Second());
 }
 
 static void SavePreset() {
@@ -230,25 +250,6 @@ static bool WriteAll(const std::wstring& path, const std::string& data) {
     return ok && n == data.size();
 }
 
-static std::set<int> NeededWidths() {
-    std::set<int> need;
-    for (auto& p : g_cfg.presets) { need.insert(p.second); need.insert(g_cfg.targetW - p.second); }
-    return need;
-}
-
-static std::string ResolutionsXml(const std::set<int>& widths) {
-    std::string block = "<resolutions>\n";
-    for (int w : widths) {
-        char buf[256];
-        snprintf(buf, sizeof(buf),
-                 "        <resolution>\n            <width>%d</width>\n            <height>%d</height>\n"
-                 "            <refresh_rate>%d</refresh_rate>\n        </resolution>\n",
-                 w, g_cfg.height, g_cfg.refresh);
-        block += buf;
-    }
-    return block + "    </resolutions>";
-}
-
 static std::string XmlEscape(const std::string& s) {
     std::string o;
     for (char ch : s) {
@@ -260,79 +261,54 @@ static std::string XmlEscape(const std::string& s) {
     return o;
 }
 
-// Writes a complete vdd_settings.xml for the current config: one monitor per VDD instance (two
-// monitors in one instance freeze, VDD bugs #140/#319), rendered on `gpu`. Needs admin.
-static bool WriteVddSettings(const std::wstring& gpu) {
+// The complete vdd_settings.xml for the current config: one monitor per VDD instance (two monitors
+// in one instance freeze, VDD bugs #140/#319), rendered on `gpu`, every mode the presets need, and
+// a single global refresh rate (VDD multiplies every resolution by every <g_refresh_rate>; its mode
+// buffer is small and silently drops modes when it overflows).
+static std::string VddSettingsXml(const std::wstring& gpu) {
+    std::set<std::pair<int, int>> modes;
+    for (auto& p : g_cfg.presets)
+        for (int part : {p.second, g_cfg.Total() - p.second}) {
+            SIZE s = g_cfg.PartSize(part);
+            modes.insert({s.cx, s.cy});
+        }
     std::string x = "<?xml version='1.0' encoding='utf-8'?>\n<vdd_settings>\n"
                     "    <monitors>\n        <count>1</count>\n    </monitors>\n";
     if (!gpu.empty()) x += "    <gpu>\n        <friendlyname>" + XmlEscape(Narrow(gpu)) + "</friendlyname>\n    </gpu>\n";
     x += "    <global>\n        <g_refresh_rate>" + std::to_string(g_cfg.refresh) + "</g_refresh_rate>\n    </global>\n";
-    x += "    " + ResolutionsXml(NeededWidths()) + "\n";
+    x += "    <resolutions>\n";
+    for (auto& [w, h] : modes) {
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "        <resolution>\n            <width>%d</width>\n            <height>%d</height>\n"
+                 "            <refresh_rate>%d</refresh_rate>\n        </resolution>\n",
+                 w, h, g_cfg.refresh);
+        x += buf;
+    }
+    x += "    </resolutions>\n";
     x += "    <options>\n"
          "        <CustomEdid>false</CustomEdid>\n        <PreventSpoof>false</PreventSpoof>\n"
          "        <EdidCeaOverride>false</EdidCeaOverride>\n        <HardwareCursor>true</HardwareCursor>\n"
          "        <SDR10bit>false</SDR10bit>\n        <HDRPlus>false</HDRPlus>\n"
          "        <logging>false</logging>\n        <debuglogging>false</debuglogging>\n"
          "    </options>\n</vdd_settings>\n";
-    std::wstring dir = g_cfg.vddSettings.substr(0, g_cfg.vddSettings.find_last_of(L"\\/"));
-    CreateDirectoryW(dir.c_str(), nullptr);
-    if (!WriteAll(g_cfg.vddSettings, x)) {
-        Log("cannot write %s (admin rights needed)", Narrow(g_cfg.vddSettings).c_str());
-        return false;
-    }
-    Log("wrote %s", Narrow(g_cfg.vddSettings).c_str());
-    return true;
+    return x;
 }
 
-// Makes <resolutions> contain exactly the widths every preset needs. Returns:
+static std::wstring TargetAdapter();  // GPU of the configured monitor (monitor code below)
+
+// Makes vdd_settings.xml match the current config. Needs admin to write. Returns:
 //  1 = file changed (driver restart needed), 0 = already fine, -1 = error
 static int EnsureVddModes() {
-    std::set<int> need = NeededWidths();
-
-    std::string x;
-    if (!ReadAll(g_cfg.vddSettings, x)) { Log("cannot read %s", Narrow(g_cfg.vddSettings).c_str()); return -1; }
-    size_t a = x.find("<resolutions>"), b = x.find("</resolutions>");
-    if (a == std::string::npos || b == std::string::npos || b < a) { Log("vdd_settings.xml: no <resolutions>"); return -1; }
-    b += strlen("</resolutions>");
-
-    std::string cur = x.substr(a, b - a);
-    std::set<int> have;
-    bool sameHR = true;
-    std::regex re("<resolution>\\s*<width>(\\d+)</width>\\s*<height>(\\d+)</height>\\s*<refresh_rate>(\\d+)</refresh_rate>");
-    for (std::sregex_iterator it(cur.begin(), cur.end(), re), end; it != end; ++it) {
-        have.insert(std::stoi((*it)[1]));
-        sameHR &= std::stoi((*it)[2]) == g_cfg.height && std::stoi((*it)[3]) == g_cfg.refresh;
-    }
-    // VDD multiplies every resolution by every <g_refresh_rate>; its mode buffer is small and
-    // silently drops modes when it overflows ("Input buffer is too small for target modes").
-    // Keep a single global rate = the configured one.
-    bool globalChanged = false;
-    {
-        size_t ga = x.find("<global>"), gb = x.find("</global>");
-        std::string want = "<global>\n        <g_refresh_rate>" + std::to_string(g_cfg.refresh) +
-                           "</g_refresh_rate>\n    </global>";
-        if (ga != std::string::npos && gb != std::string::npos && gb > ga) {
-            gb += strlen("</global>");
-            std::string g = x.substr(ga, gb - ga);
-            std::regex rr("<g_refresh_rate>(\\d+)</g_refresh_rate>");
-            std::set<int> rates;
-            for (std::sregex_iterator it(g.begin(), g.end(), rr), end; it != end; ++it) rates.insert(std::stoi((*it)[1]));
-            if (rates != std::set<int>{g_cfg.refresh}) {
-                x.replace(ga, gb - ga, want);
-                globalChanged = true;
-                a = x.find("<resolutions>");
-                b = x.find("</resolutions>") + strlen("</resolutions>");
-            }
-        }
-    }
-    if (have == need && sameHR && !globalChanged) return 0;
-
-    x.replace(a, b - a, ResolutionsXml(need));
-    if (!WriteAll(g_cfg.vddSettings, x)) {
+    std::string want = VddSettingsXml(TargetAdapter()), have;
+    if (ReadAll(g_cfg.vddSettings, have) && have == want) return 0;
+    std::wstring dir = g_cfg.vddSettings.substr(0, g_cfg.vddSettings.find_last_of(L"\\/"));
+    CreateDirectoryW(dir.c_str(), nullptr);
+    if (!WriteAll(g_cfg.vddSettings, want)) {
         Log("cannot write %s (admin rights needed)", Narrow(g_cfg.vddSettings).c_str());
         return -1;
     }
-    Log("vdd_settings.xml updated: %zu resolutions", need.size());
+    Log("vdd_settings.xml updated");
     return 1;
 }
 
@@ -404,6 +380,7 @@ struct Mon {
     std::wstring hwid;  // monitor device interface path
     std::wstring desc;  // adapter description
     bool attached = false, primary = false;
+    DWORD orient = DMDO_DEFAULT;
     RECT rc{};
     DWORD hz = 0;
     HMONITOR h = nullptr;
@@ -443,6 +420,7 @@ static std::vector<Mon> ListMonitors() {
                 m.rc = {dm.dmPosition.x, dm.dmPosition.y, dm.dmPosition.x + LONG(dm.dmPelsWidth),
                         dm.dmPosition.y + LONG(dm.dmPelsHeight)};
                 m.hz = dm.dmDisplayFrequency;
+                m.orient = dm.dmDisplayOrientation;
                 POINT c{(m.rc.left + m.rc.right) / 2, (m.rc.top + m.rc.bottom) / 2};
                 m.h = MonitorFromPoint(c, MONITOR_DEFAULTTONULL);
             }
@@ -461,31 +439,62 @@ static bool IsTarget(const Mon& m) {
 
 static DWORD BestHz(const std::wstring& gdi, int w, int h);
 
-// "\\?\DISPLAY#XMI3446#5&...#{guid}" -> "XMI3446"
-static std::wstring ModelId(const std::wstring& iface) {
+// "\\?\DISPLAY#XMI3446#5&...&UID4355#{guid}" -> "XMI3446" (withInstance: "XMI3446#5&...&UID4355")
+static std::wstring MonitorId(const std::wstring& iface, bool withInstance) {
     std::wstring u = iface;
     std::transform(u.begin(), u.end(), u.begin(), ::towupper);
     size_t a = u.find(L"DISPLAY#");
     if (a == std::wstring::npos) return {};
     a += 8;
     size_t b = u.find(L'#', a);
+    if (withInstance && b != std::wstring::npos) b = u.find(L'#', b + 1);
     return iface.substr(a, b == std::wstring::npos ? std::wstring::npos : b - a);
 }
 
-// Widest attached physical monitor with an aspect ratio of at least 21:10.
+static bool IsPhysical(const Mon& m) { return m.attached && !m.hwid.empty() && !IsSource(m); }
+
+// Everything needed to configure `m` as the split target. Two monitors of the same model get
+// the instance part in their id so they can be told apart.
+static Detected TargetFromMon(const Mon& m, const std::vector<Mon>& all) {
+    std::wstring id = MonitorId(m.hwid, false);
+    int same = 0;
+    for (auto& o : all) same += IsPhysical(o) && MonitorId(o.hwid, false) == id;
+    if (same > 1) id = MonitorId(m.hwid, true);
+    int w = W(m.rc), h = H(m.rc);
+    DWORD hz = BestHz(m.gdi, w, h);
+    return {id, m.desc, w, h, int(hz ? hz : m.hz ? m.hz : 60)};
+}
+
+// Physical monitors that can be split (attached, not virtual, large enough for two parts).
+static std::vector<const Mon*> SplittableMonitors(const std::vector<Mon>& mons) {
+    std::vector<const Mon*> out;
+    for (auto& m : mons)
+        if (IsPhysical(m) && !MonitorId(m.hwid, false).empty() && std::max(W(m.rc), H(m.rc)) >= 640) out.push_back(&m);
+    return out;
+}
+
+// First run: the widest ultrawide (aspect >= 21:10) if there is one, otherwise the primary
+// monitor, otherwise any.
 static bool DetectTarget(Detected& out) {
-    int best = 0;
-    for (auto& m : ListMonitors()) {
-        if (!m.attached || m.hwid.empty() || IsSource(m)) continue;
-        int w = W(m.rc), h = H(m.rc);
-        if (h <= 0 || w * 10 < h * 21 || w <= best) continue;
-        std::wstring id = ModelId(m.hwid);
-        if (id.empty()) continue;
-        DWORD hz = BestHz(m.gdi, w, h);
-        best = w;
-        out = {id, m.desc, w, h, int(hz ? hz : m.hz ? m.hz : 60)};
+    auto mons = ListMonitors();
+    auto cand = SplittableMonitors(mons);
+    const Mon* best = nullptr;
+    for (auto m : cand) {
+        int w = W(m->rc), h = H(m->rc);
+        if (w * 10 >= h * 21 && (!best || w > W(best->rc))) best = m;
     }
-    return best > 0;
+    for (auto m : cand)
+        if (!best && m->primary) best = m;
+    if (!best && !cand.empty()) best = cand[0];
+    if (!best) return false;
+    out = TargetFromMon(*best, mons);
+    return true;
+}
+
+static std::wstring TargetAdapter() {
+    for (auto& m : ListMonitors())
+        if (IsTarget(m)) return m.desc;
+    return {};
 }
 
 static DWORD BestHz(const std::wstring& gdi, int w, int h) {
@@ -519,6 +528,26 @@ static LONG SetMode(const std::wstring& gdi, int w, int h, int x, int y, bool pr
     return r;
 }
 
+// Applies a mode right away (not staged), optionally saving it to the registry. Unlike staging
+// with CDS_NORESET this reliably keeps the rotation of portrait monitors.
+static LONG SetModeNow(const std::wstring& gdi, int w, int h, int x, int y, DWORD orientation, bool save) {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    EnumDisplaySettingsW(gdi.c_str(), ENUM_CURRENT_SETTINGS, &dm);
+    dm.dmPelsWidth = w;
+    dm.dmPelsHeight = h;
+    dm.dmPosition = {x, y};
+    dm.dmDisplayOrientation = orientation;
+    bool rotated = orientation == DMDO_90 || orientation == DMDO_270;
+    DWORD hz = rotated ? BestHz(gdi, h, w) : BestHz(gdi, w, h);
+    if (hz) dm.dmDisplayFrequency = hz;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION | DM_DISPLAYORIENTATION | (hz ? DM_DISPLAYFREQUENCY : 0);
+    LONG r = ChangeDisplaySettingsExW(gdi.c_str(), &dm, nullptr, save ? CDS_UPDATEREGISTRY : 0, nullptr);
+    Log("  %s -> %dx%d rot%lu at (%d,%d) now%s : %ld", Narrow(gdi).c_str(), w, h, orientation * 90, x, y,
+        save ? " + registry" : "", r);
+    return r;
+}
+
 static LONG Detach(const std::wstring& gdi) {
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
@@ -528,33 +557,116 @@ static LONG Detach(const std::wstring& gdi) {
     return r;
 }
 
+// ---- the normal (unsplit) layout of the physical monitors, remembered in HKCU so that both the
+// split and the normal layout can be applied in absolute coordinates whatever state Windows is in
+// (after a VDD restart it re-adds the virtual monitors at arbitrary spots).
+
+struct SavedMon {
+    std::wstring path;  // monitor interface path
+    int x = 0, y = 0, w = 0, h = 0;
+    DWORD orient = DMDO_DEFAULT;
+    bool primary = false;
+};
+
+static void SaveNormalLayout(const std::vector<Mon>& mons) {
+    std::wstring s;
+    for (auto& m : mons) {
+        if (!IsPhysical(m)) continue;
+        s += m.hwid + L"\t" + std::to_wstring(m.rc.left) + L"\t" + std::to_wstring(m.rc.top) + L"\t" +
+             std::to_wstring(W(m.rc)) + L"\t" + std::to_wstring(H(m.rc)) + L"\t" + std::to_wstring(m.orient) + L"\t" +
+             (m.primary ? L"1" : L"0") + L"\n";
+    }
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Splitwide", L"NormalLayout", REG_SZ, s.c_str(),
+                    DWORD((s.size() + 1) * sizeof(wchar_t)));
+}
+
+static std::vector<SavedMon> LoadNormalLayout() {
+    std::vector<SavedMon> out;
+    DWORD size = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Splitwide", L"NormalLayout", RRF_RT_REG_SZ, nullptr, nullptr,
+                     &size) != ERROR_SUCCESS)
+        return out;
+    std::wstring s(size / sizeof(wchar_t), L'\0');
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Splitwide", L"NormalLayout", RRF_RT_REG_SZ, nullptr, s.data(), &size);
+    s.resize(wcslen(s.c_str()));
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t nl = s.find(L'\n', pos);
+        std::wstring line = s.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos);
+        pos = nl == std::wstring::npos ? s.size() : nl + 1;
+        std::vector<std::wstring> f;
+        for (size_t a = 0;;) {
+            size_t t = line.find(L'\t', a);
+            f.push_back(line.substr(a, t == std::wstring::npos ? std::wstring::npos : t - a));
+            if (t == std::wstring::npos) break;
+            a = t + 1;
+        }
+        if (f.size() != 7) continue;
+        out.push_back({f[0], _wtoi(f[1].c_str()), _wtoi(f[2].c_str()), _wtoi(f[3].c_str()), _wtoi(f[4].c_str()),
+                       DWORD(_wtoi(f[5].c_str())), f[6] == L"1"});
+    }
+    return out;
+}
+
+// Split: the two virtual monitors take the place of the target (left+right or top+bottom) and the
+// target is parked to the right of everything. Normal: the target goes back and the virtual
+// monitors are detached. Other monitors are never touched: re-setting them through the registry
+// loses the rotation of portrait monitors on some setups.
 static bool ApplyLayout(bool split) {
     auto mons = ListMonitors();
     const Mon* target = nullptr;
     std::vector<const Mon*> src, other;
+    bool anySource = false;
     for (auto& m : mons) {
         if (IsTarget(m)) target = &m;
-        else if (IsSource(m)) src.push_back(&m);
+        else if (IsSource(m)) { src.push_back(&m); anySource |= m.attached; }
         else if (m.attached) other.push_back(&m);
     }
-    if (!target) { Log("layout: ultrawide not found"); return false; }
+    if (!target) { Log("layout: monitor %s not found", Narrow(g_cfg.targetHwid).c_str()); return false; }
     if (split && src.size() < 2) { Log("layout: need 2 virtual monitors, found %zu", src.size()); return false; }
     std::sort(src.begin(), src.end(), [](auto a, auto b) { return GdiIndex(a->gdi) < GdiIndex(b->gdi); });
 
-    Log("applying %s layout", split ? "split" : "normal");
-    int x = 0;
-    for (auto m : other) { x -= W(m->rc); SetMode(m->gdi, W(m->rc), H(m->rc), x, 0, false); }
-    const int L = g_cfg.LeftW(), R = g_cfg.RightW(), Hh = g_cfg.height;
+    if (!anySource && target->attached) SaveNormalLayout(mons);  // this is the normal layout right now
+    // Where the target lives in the normal layout: remembered, or right where it is if nothing is
+    // split now, or (split, nothing remembered) 0,0 as the primary monitor.
+    const SavedMon* saved = nullptr;
+    auto layout = LoadNormalLayout();
+    for (auto& s : layout)
+        if (!_wcsicmp(s.path.c_str(), target->hwid.c_str())) saved = &s;
+    POINT home{0, 0};
+    bool primary = true;
+    if (saved) home = {saved->x, saved->y}, primary = saved->primary;
+    else if (!anySource) home = {target->rc.left, target->rc.top}, primary = target->primary;
+    LONG right = LONG_MIN;
+    for (auto m : other) right = std::max(right, m->rc.right);
+
+    Log("applying %s layout, home (%ld,%ld)%s%s", split ? "split" : "normal", home.x, home.y,
+        primary ? " primary" : "", saved ? " (remembered)" : "");
     if (split) {
-        SetMode(src[0]->gdi, L, Hh, 0, 0, true, DMDO_DEFAULT);
-        SetMode(src[1]->gdi, R, Hh, L, 0, false, DMDO_DEFAULT);
-        SetMode(target->gdi, g_cfg.targetW, Hh, L + R, 0, false);
+        SIZE a = g_cfg.PartSize(g_cfg.First()), b = g_cfg.PartSize(g_cfg.Second());
+        POINT pb = g_cfg.Vertical() ? POINT{home.x, home.y + a.cy} : POINT{home.x + a.cx, home.y};
+        SetMode(src[0]->gdi, a.cx, a.cy, home.x, home.y, primary, DMDO_DEFAULT);
+        SetMode(src[1]->gdi, b.cx, b.cy, pb.x, pb.y, false, DMDO_DEFAULT);
+        right = std::max<LONG>(right, home.x + (g_cfg.Vertical() ? a.cx : a.cx + b.cx));
+        SetMode(target->gdi, g_cfg.targetW, g_cfg.height, right, home.y, false);
     } else {
-        SetMode(target->gdi, g_cfg.targetW, Hh, 0, 0, true);
+        SetMode(target->gdi, g_cfg.targetW, g_cfg.height, home.x, home.y, primary);
         for (auto m : src) Detach(m->gdi);
     }
     LONG r = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
     Log("layout apply: %ld", r);
+
+    // The final apply re-reads the registry settings of every monitor; stale ones there (e.g. a
+    // portrait monitor saved as landscape) silently change the other monitors. Put them back.
+    for (auto& now : ListMonitors()) {
+        for (auto m : other) {
+            if (now.gdi != m->gdi) continue;
+            if (EqualRect(&now.rc, &m->rc) && now.orient == m->orient) continue;
+            Log("  %s changed by Windows (%dx%d rot%lu at %ld,%ld), restoring", Narrow(m->gdi).c_str(), W(now.rc),
+                H(now.rc), now.orient * 90, now.rc.left, now.rc.top);
+            SetModeNow(m->gdi, W(m->rc), H(m->rc), m->rc.left, m->rc.top, m->orient, true);
+        }
+    }
     return r == DISP_CHANGE_SUCCESSFUL;
 }
 
@@ -642,10 +754,15 @@ public:
             box = {std::min(box.left, m.rc.left), std::min(box.top, m.rc.top), std::max(box.right, m.rc.right),
                    std::max(box.bottom, m.rc.bottom)};
         }
-        std::sort(src.begin(), src.end(), [](auto& a, auto& b) { return a.left < b.left; });
+        std::sort(src.begin(), src.end(),
+                  [](auto& a, auto& b) { return a.left != b.left ? a.left < b.left : a.top < b.top; });
         RECT x;
-        return target && src.size() >= 2 && !IntersectRect(&x, &box, &target->rc) && W(src[0]) == g_cfg.LeftW() &&
-               W(src[1]) == g_cfg.RightW() && src[1].left == src[0].right;
+        if (!target || src.size() < 2 || IntersectRect(&x, &box, &target->rc)) return false;
+        SIZE a = g_cfg.PartSize(g_cfg.First()), b = g_cfg.PartSize(g_cfg.Second());
+        bool sizes = W(src[0]) == a.cx && H(src[0]) == a.cy && W(src[1]) == b.cx && H(src[1]) == b.cy;
+        bool adjacent = g_cfg.Vertical() ? src[1].left == src[0].left && src[1].top == src[0].bottom
+                                         : src[1].top == src[0].top && src[1].left == src[0].right;
+        return sizes && adjacent;
     }
 
     // Called on the UI thread. Frames are rendered on a dedicated thread so that modal UI
@@ -787,7 +904,9 @@ private:
         }
         if (!target) { Log("ultrawide is not attached to the desktop"); return false; }
         if (sources_.empty()) { Log("no virtual monitors attached"); return false; }
-        std::sort(sources_.begin(), sources_.end(), [](auto& a, auto& b) { return a.mon.rc.left < b.mon.rc.left; });
+        std::sort(sources_.begin(), sources_.end(), [](auto& a, auto& b) {
+            return a.mon.rc.left != b.mon.rc.left ? a.mon.rc.left < b.mon.rc.left : a.mon.rc.top < b.mon.rc.top;
+        });
         LONG minX = sources_[0].mon.rc.left, minY = LONG_MAX;
         for (auto& s : sources_) minY = std::min(minY, s.mon.rc.top);
         for (auto& s : sources_) { s.dx = s.mon.rc.left - minX; s.dy = s.mon.rc.top - minY; }
@@ -932,6 +1051,7 @@ enum : UINT {
     ID_RELOAD_CONFIG = 103,
     ID_UAC_VISIBLE = 104,
     ID_PRESET_BASE = 200,
+    ID_MONITOR_BASE = 300,
     HK_QUIT = 1,
     HK_TOGGLE = 2,
     TIMER_RESTART = 1,
@@ -1083,6 +1203,32 @@ static void SelectPreset(size_t i) {
     SetSplit(true);
 }
 
+// Monitors offered in the tray menu (rebuilt each time the menu opens).
+static std::vector<Detected> g_monChoices;
+
+static std::wstring MonitorLabel(const Detected& d) {
+    std::wstring id = d.hwid.substr(0, d.hwid.find(L'#'));
+    return id + L"  " + std::to_wstring(d.w) + L"×" + std::to_wstring(d.h) +
+           (d.h > d.w ? L"  (верх + низ)" : L"");
+}
+
+// Switches the split target to another monitor: new config.ini (presets for its size), then the
+// split is re-applied there if it was on.
+static void SelectMonitor(size_t i) {
+    if (i >= g_monChoices.size() || g_monChoices[i].hwid == g_cfg.targetHwid) return;
+    Detected d = g_monChoices[i];
+    bool wasSplit = g_app.split;
+    if (wasSplit) SetSplit(false);
+    if (!WriteConfigFile(g_cfg.path, DefaultConfigText(d), true)) {
+        Notify(L"Не удалось записать config.ini", g_cfg.path.c_str());
+        return;
+    }
+    Log("monitor -> %s %dx%d", Narrow(d.hwid).c_str(), d.w, d.h);
+    LoadConfig();
+    if (wasSplit) SetSplit(true);
+    else UpdateTray();
+}
+
 static void ReloadConfig() {
     LoadConfig();
     if (g_app.split) SetSplit(true);
@@ -1129,6 +1275,15 @@ static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 AppendMenuW(presets, MF_STRING | (g_cfg.presets[i].first == g_cfg.preset ? MF_CHECKED : 0),
                             ID_PRESET_BASE + UINT(i), g_cfg.presets[i].first.c_str());
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(presets), L"Пресет");
+            HMENU monitors = CreatePopupMenu();
+            auto mons = ListMonitors();
+            g_monChoices.clear();
+            for (auto mon : SplittableMonitors(mons)) g_monChoices.push_back(TargetFromMon(*mon, mons));
+            for (size_t i = 0; i < g_monChoices.size(); ++i)
+                AppendMenuW(monitors, MF_STRING | (g_monChoices[i].hwid == g_cfg.targetHwid ? MF_CHECKED : 0),
+                            ID_MONITOR_BASE + UINT(i), MonitorLabel(g_monChoices[i]).c_str());
+            if (g_monChoices.empty()) AppendMenuW(monitors, MF_STRING | MF_GRAYED, 0, L"нет подходящих мониторов");
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(monitors), L"Монитор");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING | (UacOnNormalDesktop() ? MF_CHECKED : 0), ID_UAC_VISIBLE,
                         L"Показывать окна UAC в разделённом режиме");
@@ -1155,6 +1310,7 @@ static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!SetUacOnNormalDesktop(!UacOnNormalDesktop()))
                 Notify(L"Не удалось изменить настройку UAC", L"Нужны права администратора: запустите Splitwide через установщик.");
         }
+        else if (LOWORD(w) >= ID_MONITOR_BASE) SelectMonitor(LOWORD(w) - ID_MONITOR_BASE);
         else if (LOWORD(w) >= ID_PRESET_BASE) SelectPreset(LOWORD(w) - ID_PRESET_BASE);
         return 0;
     case WM_HOTKEY:
@@ -1223,8 +1379,7 @@ static int RunTray() {
     UpdateTray(true);
     Log("tray started, split=%d", g_app.split);
     if (g_cfg.targetHwid.empty()) {
-        Notify(L"Ультраширокий монитор не найден",
-               L"Подключите монитор 21:9 или шире и перезапустите Splitwide.");
+        Notify(L"Монитор не найден", L"Выберите монитор в меню трея: правый клик → «Монитор».");
         g_app.split = false;
         UpdateTray();
     }
@@ -1286,17 +1441,40 @@ int wmain(int argc, wchar_t** argv) {
             for (auto& m : mons)
                 if (IsTarget(m)) target = &m;
             if (!target) {
-                fprintf(stderr, "ultrawide monitor not found (target_hwid=%s)\n", Narrow(g_cfg.targetHwid).c_str());
+                fprintf(stderr, "monitor not found (target_hwid=%s)\n", Narrow(g_cfg.targetHwid).c_str());
                 return 3;
             }
-            printf("monitor: %s %dx%d @ %d Hz on %s\n", Narrow(g_cfg.targetHwid).c_str(), g_cfg.targetW, g_cfg.height,
-                   g_cfg.refresh, Narrow(target->desc).c_str());
+            printf("monitor: %s %dx%d @ %d Hz on %s, %s\n", Narrow(g_cfg.targetHwid).c_str(), g_cfg.targetW,
+                   g_cfg.height, g_cfg.refresh, Narrow(target->desc).c_str(),
+                   g_cfg.Vertical() ? "top + bottom" : "left + right");
             for (auto& p : g_cfg.presets) printf("preset:  %s\n", Narrow(p.first).c_str());
-            if (!WriteVddSettings(target->desc)) return 4;
+            if (EnsureVddModes() < 0) return 4;
             RestartVdd();  // no-op before the devices exist
             return 0;
         }
-        if (cmd == L"--mode" && argc == 6) {  // --mode \\.\DISPLAYn WxH rotDeg X,Y
+        if (cmd == L"--persist") {  // save the current (live) layout to Windows' display database
+            UINT32 np = 0, nm = 0;
+            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return 1;
+            std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+            std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+            if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS)
+                return 1;
+            LONG r = SetDisplayConfig(np, paths.data(), nm, modes.data(),
+                                      SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES);
+            printf("persist: %ld\n", r);
+            return r == ERROR_SUCCESS ? 0 : 1;
+        }
+        // --mode \\.\DISPLAYn WxH rotDeg X,Y [--now | --reg]
+        //   --now: apply immediately, registry untouched; --reg: apply immediately and save to registry
+        if (cmd == L"--mode" && (argc == 6 || argc == 7)) {
+            if (argc == 7) {
+                int w, h, rot, x, y;
+                if (swscanf_s(argv[3], L"%dx%d", &w, &h) != 2 || swscanf_s(argv[4], L"%d", &rot) != 1 ||
+                    swscanf_s(argv[5], L"%d,%d", &x, &y) != 2)
+                    return 2;
+                LONG r = SetModeNow(argv[2], w, h, x, y, DWORD(rot / 90), !wcscmp(argv[6], L"--reg"));
+                return r == DISP_CHANGE_SUCCESSFUL ? 0 : 1;
+            }
             int w, h, rot, x, y;
             if (swscanf_s(argv[3], L"%dx%d", &w, &h) != 2 || swscanf_s(argv[4], L"%d", &rot) != 1 ||
                 swscanf_s(argv[5], L"%d,%d", &x, &y) != 2)
