@@ -8,7 +8,7 @@ if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 $stage = Join-Path $root 'dist\Splitwide'
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$stage\setup" | Out-Null
-Copy-Item "$root\splitwide\build\splitwide.exe", "$root\Install.cmd", "$root\Uninstall.cmd", "$root\README.md" $stage
+Copy-Item "$root\splitwide\build\splitwide.exe", "$root\Install.cmd", "$root\Uninstall.cmd", "$root\README.md", "$root\README.en.md" $stage
 Copy-Item "$root\setup\install.ps1", "$root\setup\uninstall.ps1" "$stage\setup"
 
 $zip = Join-Path $root 'dist\Splitwide.zip'
