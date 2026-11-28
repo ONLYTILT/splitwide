@@ -1,0 +1,5 @@
+build/
+dist/
+*.log
+.claude/
+padding truncated data block with 1 byte.txt
