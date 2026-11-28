@@ -608,10 +608,59 @@ static std::vector<SavedMon> LoadNormalLayout() {
     return out;
 }
 
+// Saves the live layout to Windows' display database (what Windows restores at boot/logon).
+static bool PersistLayout() {
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return false;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS)
+        return false;
+    LONG r = SetDisplayConfig(np, paths.data(), nm, modes.data(),
+                              SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES);
+    Log("layout saved to the display database: %ld", r);
+    return r == ERROR_SUCCESS;
+}
+
+static const SavedMon* FindSaved(const std::vector<SavedMon>& layout, const Mon& m) {
+    for (auto& s : layout)
+        if (!_wcsicmp(s.path.c_str(), m.hwid.c_str())) return &s;
+    return nullptr;
+}
+
+// Windows keeps stale settings for the other monitors (e.g. a portrait monitor saved as
+// landscape) and brings them back on boot and on layout changes. Puts every other physical
+// monitor where the remembered normal layout has it (or, if it isn't remembered, where `before`
+// had it) and saves the result to the display database. Returns the number of monitors fixed.
+static int RestoreOthers(const std::vector<Mon>* before = nullptr) {
+    auto layout = LoadNormalLayout();
+    int fixed = 0;
+    for (auto& m : ListMonitors()) {
+        if (!IsPhysical(m) || IsTarget(m)) continue;
+        int x, y, w, h;
+        DWORD o;
+        if (const SavedMon* s = FindSaved(layout, m)) {
+            x = s->x, y = s->y, w = s->w, h = s->h, o = s->orient;
+        } else {
+            const Mon* b = nullptr;
+            if (before)
+                for (auto& p : *before)
+                    if (p.gdi == m.gdi) b = &p;
+            if (!b || !b->attached) continue;
+            x = b->rc.left, y = b->rc.top, w = W(b->rc), h = H(b->rc), o = b->orient;
+        }
+        if (m.rc.left == x && m.rc.top == y && W(m.rc) == w && H(m.rc) == h && m.orient == o) continue;
+        Log("  %s is %dx%d rot%lu at (%ld,%ld), restoring", Narrow(m.gdi).c_str(), W(m.rc), H(m.rc), m.orient * 90,
+            m.rc.left, m.rc.top);
+        SetModeNow(m.gdi, w, h, x, y, o, false);  // the legacy registry can't keep the rotation anyway
+        ++fixed;
+    }
+    return fixed;
+}
+
 // Split: the two virtual monitors take the place of the target (left+right or top+bottom) and the
 // target is parked to the right of everything. Normal: the target goes back and the virtual
-// monitors are detached. Other monitors are never touched: re-setting them through the registry
-// loses the rotation of portrait monitors on some setups.
+// monitors are detached. Other monitors keep their remembered position, size and rotation.
 static bool ApplyLayout(bool split) {
     auto mons = ListMonitors();
     const Mon* target = nullptr;
@@ -629,19 +678,28 @@ static bool ApplyLayout(bool split) {
     if (!anySource && target->attached) SaveNormalLayout(mons);  // this is the normal layout right now
     // Where the target lives in the normal layout: remembered, or right where it is if nothing is
     // split now, or (split, nothing remembered) 0,0 as the primary monitor.
-    const SavedMon* saved = nullptr;
     auto layout = LoadNormalLayout();
-    for (auto& s : layout)
-        if (!_wcsicmp(s.path.c_str(), target->hwid.c_str())) saved = &s;
+    const SavedMon* saved = FindSaved(layout, *target);
     POINT home{0, 0};
     bool primary = true;
     if (saved) home = {saved->x, saved->y}, primary = saved->primary;
     else if (!anySource) home = {target->rc.left, target->rc.top}, primary = target->primary;
     LONG right = LONG_MIN;
-    for (auto m : other) right = std::max(right, m->rc.right);
+    for (auto m : other) {
+        const SavedMon* s = FindSaved(layout, *m);
+        right = std::max<LONG>(right, s ? s->x + s->w : m->rc.right);
+    }
 
     Log("applying %s layout, home (%ld,%ld)%s%s", split ? "split" : "normal", home.x, home.y,
         primary ? " primary" : "", saved ? " (remembered)" : "");
+    // Every other monitor goes into the same batch with its full mode: the final apply takes
+    // unstaged monitors from the legacy registry, which can't hold the rotation of portrait ones.
+    for (auto m : other) {
+        if (const SavedMon* s = FindSaved(layout, *m))
+            SetMode(m->gdi, s->w, s->h, s->x, s->y, s->primary, int(s->orient));
+        else
+            SetMode(m->gdi, W(m->rc), H(m->rc), m->rc.left, m->rc.top, false, int(m->orient));
+    }
     if (split) {
         SIZE a = g_cfg.PartSize(g_cfg.First()), b = g_cfg.PartSize(g_cfg.Second());
         POINT pb = g_cfg.Vertical() ? POINT{home.x, home.y + a.cy} : POINT{home.x + a.cx, home.y};
@@ -655,18 +713,7 @@ static bool ApplyLayout(bool split) {
     }
     LONG r = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
     Log("layout apply: %ld", r);
-
-    // The final apply re-reads the registry settings of every monitor; stale ones there (e.g. a
-    // portrait monitor saved as landscape) silently change the other monitors. Put them back.
-    for (auto& now : ListMonitors()) {
-        for (auto m : other) {
-            if (now.gdi != m->gdi) continue;
-            if (EqualRect(&now.rc, &m->rc) && now.orient == m->orient) continue;
-            Log("  %s changed by Windows (%dx%d rot%lu at %ld,%ld), restoring", Narrow(m->gdi).c_str(), W(now.rc),
-                H(now.rc), now.orient * 90, now.rc.left, now.rc.top);
-            SetModeNow(m->gdi, W(m->rc), H(m->rc), m->rc.left, m->rc.top, m->orient, true);
-        }
-    }
+    RestoreOthers(&mons);
     return r == DISP_CHANGE_SUCCESSFUL;
 }
 
@@ -1383,6 +1430,7 @@ static int RunTray() {
         g_app.split = false;
         UpdateTray();
     }
+    RestoreOthers();  // Windows may have brought back stale settings for the other monitors at boot
     if (g_app.split) SyncVddAndLayout(false);
 
     MSG msg;
@@ -1452,17 +1500,36 @@ int wmain(int argc, wchar_t** argv) {
             RestartVdd();  // no-op before the devices exist
             return 0;
         }
-        if (cmd == L"--persist") {  // save the current (live) layout to Windows' display database
+        if (cmd == L"--persist") return PersistLayout() ? 0 : 1;  // save the live layout for boot/logon
+        if (cmd == L"--diag") {  // current vs registry settings (legacy API) vs CCD view of every monitor
+            for (auto& m : ListMonitors()) {
+                DEVMODEW c{}, r{};
+                c.dmSize = r.dmSize = sizeof(DEVMODEW);
+                EnumDisplaySettingsW(m.gdi.c_str(), ENUM_CURRENT_SETTINGS, &c);
+                EnumDisplaySettingsW(m.gdi.c_str(), ENUM_REGISTRY_SETTINGS, &r);
+                printf("%s current %lux%lu rot%lu at (%ld,%ld) | registry %lux%lu rot%lu at (%ld,%ld)\n",
+                       Narrow(m.gdi).c_str(), c.dmPelsWidth, c.dmPelsHeight, c.dmDisplayOrientation * 90,
+                       c.dmPosition.x, c.dmPosition.y, r.dmPelsWidth, r.dmPelsHeight, r.dmDisplayOrientation * 90,
+                       r.dmPosition.x, r.dmPosition.y);
+            }
             UINT32 np = 0, nm = 0;
-            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return 1;
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm);
             std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
             std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
-            if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS)
-                return 1;
-            LONG r = SetDisplayConfig(np, paths.data(), nm, modes.data(),
-                                      SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES);
-            printf("persist: %ld\n", r);
-            return r == ERROR_SUCCESS ? 0 : 1;
+            QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr);
+            for (UINT32 i = 0; i < np; ++i) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME sn{};
+                sn.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(sn), paths[i].sourceInfo.adapterId,
+                             paths[i].sourceInfo.id};
+                DisplayConfigGetDeviceInfo(&sn.header);
+                UINT32 mi = paths[i].sourceInfo.modeInfoIdx;
+                if (mi < nm && modes[mi].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                    auto& sm = modes[mi].sourceMode;
+                    printf("CCD %s %ux%u at (%ld,%ld) rotation %d\n", Narrow(sn.viewGdiDeviceName).c_str(), sm.width,
+                           sm.height, sm.position.x, sm.position.y, int(paths[i].targetInfo.rotation));
+                }
+            }
+            return 0;
         }
         // --mode \\.\DISPLAYn WxH rotDeg X,Y [--now | --reg]
         //   --now: apply immediately, registry untouched; --reg: apply immediately and save to registry

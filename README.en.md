@@ -100,8 +100,12 @@ everything else. Other monitors are not touched.
 3. The physical monitor stays part of the desktop (Win11 Pro cannot remove it), so the cursor is
    kept off it (ClipCursor) and windows that land there are moved back.
 
-If Windows changes other monitors after a layout change (stale registry settings, e.g. a portrait
-monitor losing its rotation), Splitwide puts them back right away.
+The monitor layout is remembered while split mode is off. On every layout change the other
+monitors are passed to Windows explicitly with their remembered position and rotation; otherwise
+Windows takes their stale settings from the registry, which may not keep a portrait monitor's
+rotation. If Windows still changes something (e.g. at boot), Splitwide puts it back right away.
+So rearrange or rotate other monitors while split mode is **off**, otherwise Splitwide restores
+the remembered layout.
 
 ### Command line
 
@@ -116,6 +120,7 @@ splitwide.exe --mode \\.\DISPLAYn WxH rotDeg X,Y [--now | --reg]
                          set a monitor mode; --now applies at once without the registry,
                          --reg applies at once and saves to the registry
 splitwide.exe --persist  save the current layout to the Windows display database
+splitwide.exe --diag     current monitor settings vs the registry and the Windows display database
 ```
 
 If the monitor layout gets messed up, put each monitor back with `--mode ... --now` and save the
