@@ -1,10 +1,11 @@
 ﻿# Splitwide: установка в один шаг.
 #  1. ставит Virtual Display Driver через winget (если его нет)
-#  2. копирует splitwide.exe в %LOCALAPPDATA%\Splitwide
+#  2. копирует splitwide.exe в C:\Program Files\Splitwide и подписывает его (см. Install-Signature)
 #  3. splitwide.exe --setup: выбирает монитор (ультраширокий, иначе основной), пишет config.ini и vdd_settings.xml
 #  4. создаёт два виртуальных монитора (два устройства Root\MttVDD по одному монитору)
 #  5. регистрирует автозапуск (задача планировщика "Splitwide") и запускает программу
 # Повторный запуск безопасен: обновляет exe, существующие config.ini и устройства не трогает.
+# Настройки и лог: %LOCALAPPDATA%\Splitwide.
 param([switch]$NoPause)
 $ErrorActionPreference = 'Stop'
 
@@ -31,8 +32,38 @@ function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
 function Fail($text) { throw $text }
 
 function Invoke-Splitwide($exe, $arg) {
-    $p = Start-Process $exe $arg -Wait -PassThru -NoNewWindow
+    # without -NoNewWindow: a uiAccess exe has to be started through ShellExecute
+    $p = Start-Process $exe $arg -Wait -PassThru -WindowStyle Hidden
     return $p.ExitCode
+}
+
+# splitwide.exe has uiAccess="true" in its manifest, so its overlay can stay above Task View
+# (Win+Tab). Windows only starts such an exe from a secure folder and signed by a trusted
+# certificate. We make a self-signed one, trust it, sign the exe and delete the private key right
+# away, so nothing else can ever be signed with it. Reinstalling replaces the old certificate.
+$CertSubject = 'CN=Splitwide local code signing'
+function Install-Signature($exe) {
+    # -DeleteKey only binds with an explicit Cert:\ path, not through the pipeline
+    foreach ($store in 'My', 'Root', 'TrustedPublisher') {
+        foreach ($c in @(Get-ChildItem "Cert:\LocalMachine\$store" | Where-Object Subject -eq $CertSubject)) {
+            $path = "Cert:\LocalMachine\$store\$($c.Thumbprint)"
+            if ($store -eq 'My') { Remove-Item -Path $path -DeleteKey } else { Remove-Item -Path $path }
+        }
+    }
+    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $CertSubject -CertStoreLocation Cert:\LocalMachine\My `
+                -NotAfter (Get-Date).AddYears(20) -KeyExportPolicy NonExportable
+    $cer = Join-Path $env:TEMP "splitwide-$($cert.Thumbprint).cer"
+    try {
+        Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+        Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+        Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+        $sig = Set-AuthenticodeSignature -FilePath $exe -Certificate $cert -HashAlgorithm SHA256
+    } finally {
+        Remove-Item $cer -ErrorAction SilentlyContinue
+        Remove-Item -Path "Cert:\LocalMachine\My\$($cert.Thumbprint)" -DeleteKey  # the private key is gone
+    }
+    if ($sig.Status -ne 'Valid') { Fail "не удалось подписать splitwide.exe: $($sig.StatusMessage)" }
+    Write-Host "подписан сертификатом $($cert.Thumbprint), закрытый ключ удалён"
 }
 
 function Get-VddDevices {
@@ -41,8 +72,9 @@ function Get-VddDevices {
 
 try {
     $root = Split-Path -Parent $PSScriptRoot
-    $dir  = Join-Path $env:LOCALAPPDATA 'Splitwide'
+    $dir  = Join-Path $env:ProgramFiles 'Splitwide'
     $exe  = Join-Path $dir 'splitwide.exe'
+    $data = Join-Path $env:LOCALAPPDATA 'Splitwide'
     $task = 'Splitwide'
 
     # ---- 1. splitwide.exe: из архива релиза или из сборки
@@ -78,8 +110,10 @@ try {
     Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue | Stop-ScheduledTask -ErrorAction SilentlyContinue
     Get-Process splitwide -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 500
-    New-Item -ItemType Directory -Force $dir | Out-Null
+    New-Item -ItemType Directory -Force $dir, $data | Out-Null
     Copy-Item $src $exe -Force
+    Install-Signature $exe
+    Remove-Item (Join-Path $data 'splitwide.exe') -ErrorAction SilentlyContinue  # copy from versions <= 0.2.1
 
     # ---- 4. монитор + настройки драйвера
     Step 'поиск монитора'
@@ -106,7 +140,10 @@ try {
     # ---- 6. автозапуск
     Step 'автозапуск'
     $user      = "$env:USERDOMAIN\$env:USERNAME"
-    $action    = New-ScheduledTaskAction -Execute $exe
+    # Task Scheduler starts programs with CreateProcess, which refuses uiAccess exes
+    # (ERROR_ELEVATION_REQUIRED); ShellExecute (here via rundll32, no console window) works.
+    $action    = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\rundll32.exe" `
+                     -Argument "shell32.dll,ShellExec_RunDLL `"$exe`""
     $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $user
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest  # чтобы двигать и окна администратора
     $settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries `
@@ -120,6 +157,8 @@ try {
     Write-Host '  правый клик - пресеты и настройки,  Ctrl+Alt+Shift+Q - выход'
 } catch {
     Write-Host "`nОшибка: $($_.Exception.Message)" -ForegroundColor Red
+    # don't leave the desktop on invisible virtual monitors: bring back whatever was installed
+    Start-ScheduledTask -TaskName 'Splitwide' -ErrorAction SilentlyContinue
     if (-not $NoPause) { Read-Host 'Enter - закрыть' }
     exit 1
 }

@@ -23,13 +23,14 @@ if (-not $admin) {
 }
 
 try {
-    $dir = Join-Path $env:LOCALAPPDATA 'Splitwide'
-    $exe = Join-Path $dir 'splitwide.exe'
+    $dir  = Join-Path $env:ProgramFiles 'Splitwide'
+    $data = Join-Path $env:LOCALAPPDATA 'Splitwide'
+    $exe  = @("$dir\splitwide.exe", "$data\splitwide.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 
     Unregister-ScheduledTask -TaskName 'Splitwide' -Confirm:$false -ErrorAction SilentlyContinue
     Get-Process splitwide -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 500
-    if (Test-Path $exe) { Start-Process $exe '--restore' -Wait -NoNewWindow }
+    if ($exe) { Start-Process $exe '--restore' -Wait -WindowStyle Hidden }  # ShellExecute: uiAccess exe
     Write-Host 'автозапуск снят, обычная раскладка мониторов восстановлена'
 
     if (-not $KeepVdd) {
@@ -46,7 +47,13 @@ try {
         Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' PromptOnSecureDesktop 1 -Type DWord
         Write-Host 'защищённый рабочий стол для UAC снова включён'
     }
-    Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+    # signing certificate made by install.ps1 (its private key was deleted right after signing)
+    foreach ($store in 'Root', 'TrustedPublisher') {
+        Get-ChildItem "Cert:\LocalMachine\$store" | Where-Object Subject -eq 'CN=Splitwide local code signing' | Remove-Item
+    }
+    Write-Host 'сертификат Splitwide удалён из доверенных'
+
+    Remove-Item $dir, $data -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item 'HKCU:\Software\Splitwide' -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "`nSplitwide удалён." -ForegroundColor Green
 } catch {

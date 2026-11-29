@@ -160,16 +160,18 @@ static std::wstring Trim(std::wstring s) {
     return b == std::wstring::npos ? L"" : s.substr(b, e - b + 1);
 }
 
-static std::wstring ExeDir() {
-    wchar_t p[MAX_PATH];
-    GetModuleFileNameW(nullptr, p, MAX_PATH);
-    std::wstring s = p;
-    return s.substr(0, s.find_last_of(L"\\/"));
+// %LOCALAPPDATA%\Splitwide: config.ini and the log (the exe itself lives in Program Files)
+static std::wstring DataDir() {
+    wchar_t dir[MAX_PATH] = L".";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
+    std::wstring d = std::wstring(dir) + L"\\Splitwide";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d;
 }
 
 static void LoadConfig() {
     Config c;
-    c.path = ExeDir() + L"\\config.ini";
+    c.path = DataDir() + L"\\config.ini";
     const wchar_t* path = c.path.c_str();
     if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
         Detected d;
@@ -1014,6 +1016,9 @@ private:
                                 L"SplitwideOverlay", L"splitwide", WS_POPUP, target_.left, target_.top,
                                 W(target_), H(target_), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!hwnd_) Check(HRESULT_FROM_WIN32(GetLastError()), "CreateWindowEx");
+        // Aero Peek (hovering a taskbar thumbnail) hides every other window; keep this one visible
+        BOOL keep = TRUE;
+        DwmSetWindowAttribute(hwnd_, DWMWA_EXCLUDED_FROM_PEEK, &keep, sizeof(keep));
 
         DXGI_SWAP_CHAIN_DESC1 sd{};
         sd.Width = W(target_);
@@ -1456,10 +1461,7 @@ static void SetupStdio() {
 }
 
 static void OpenLog() {
-    wchar_t dir[MAX_PATH];
-    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH)) return;
-    std::wstring d = std::wstring(dir) + L"\\Splitwide";
-    CreateDirectoryW(d.c_str(), nullptr);
+    std::wstring d = DataDir();
     std::wstring p = d + L"\\log.txt";
     std::wstring old = d + L"\\log.old.txt";
     MoveFileExW(p.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);

@@ -22,13 +22,21 @@ The installer:
 - picks a monitor (an ultrawide if there is one, otherwise the primary monitor) and reads its
   resolution, refresh rate and GPU; another monitor can be picked later from the tray menu;
 - creates two virtual monitors and the driver settings;
-- copies the program to `%LOCALAPPDATA%\Splitwide` and starts it at logon.
+- copies the program to `C:\Program Files\Splitwide`, signs it (see below) and starts it at logon.
+  Settings and the log live in `%LOCALAPPDATA%\Splitwide`.
 
 Windows may ask once whether to trust the driver: answer "Install".
 Running the installer again is safe (e.g. to update); settings are kept.
 
+**Why it is signed.** The picture on the physical monitor is a window on top of everything else.
+A regular program cannot be above Task View (Win+Tab) or the Start menu; only programs with the
+uiAccess flag can, like the Magnifier. Windows starts such a program only from Program Files and
+only when it is signed by a trusted certificate. The installer creates a self-signed certificate
+`CN=Splitwide local code signing`, trusts it, signs the exe and **deletes the private key right
+away**, so nothing else can ever be signed with it. Reinstalling replaces the certificate.
+
 **Uninstall:** `Uninstall.cmd`. It restores the normal monitor layout and removes the autostart,
-the program and (if you confirm) the virtual monitors.
+the program, the certificate and (if you confirm) the virtual monitors.
 
 ## Usage
 
@@ -135,8 +143,10 @@ splitwide\build.cmd                                   :: -> splitwide\build\spli
 powershell -ExecutionPolicy Bypass setup\package.ps1  :: -> dist\Splitwide.zip
 ```
 
-`Install.cmd` also works from the repository: it uses `splitwide\build\splitwide.exe` and builds
-it if it is missing.
+The built exe **cannot be run straight from `build\`**: because of uiAccess, Windows refuses to
+start it unsigned and outside Program Files. Install it with `Install.cmd` from the repository: it
+uses `splitwide\build\splitwide.exe` and builds it if it is missing. Run the commands above from
+the installed copy: `"C:\Program Files\Splitwide\splitwide.exe" --list`.
 
 ## Gotchas
 

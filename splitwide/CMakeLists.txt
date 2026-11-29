@@ -8,5 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_executable(splitwide WIN32 main.cpp)
 target_compile_definitions(splitwide PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(splitwide PRIVATE /EHsc /permissive- /W4 /utf-8 /bigobj)
-target_link_options(splitwide PRIVATE /ENTRY:wmainCRTStartup)
+# uiAccess: the overlay goes above Task View / Start. Windows only starts such an exe when it is
+# signed by a trusted certificate and lives in a secure folder (Program Files) - see install.ps1.
+target_link_options(splitwide PRIVATE /ENTRY:wmainCRTStartup /MANIFEST:EMBED "/MANIFESTUAC:level='asInvoker' uiAccess='true'")
 target_link_libraries(splitwide PRIVATE d3d11 dxgi dwmapi windowsapp user32 shell32 advapi32 gdi32 setupapi)
