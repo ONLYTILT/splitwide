@@ -108,12 +108,12 @@ everything else. Other monitors are not touched.
 3. The physical monitor stays part of the desktop (Win11 Pro cannot remove it), so the cursor is
    kept off it (ClipCursor) and windows that land there are moved back.
 
-The monitor layout is remembered while split mode is off. On every layout change the other
-monitors are passed to Windows explicitly with their remembered position and rotation; otherwise
-Windows takes their stale settings from the registry, which may not keep a portrait monitor's
-rotation. If Windows still changes something (e.g. at boot), Splitwide puts it back right away.
-So rearrange or rotate other monitors while split mode is **off**, otherwise Splitwide restores
-the remembered layout.
+The layout is changed with one SetDisplayConfig call, the API the Display settings page uses: it
+sets all monitors at once and saves the result to the database Windows uses at boot. The layout
+of the other monitors is remembered while split mode is off; on every layout change they get
+their remembered position and rotation, and if Windows changed something at boot, Splitwide puts
+it back at startup. So rearrange or rotate other monitors while split mode is **off**, otherwise
+Splitwide restores the remembered layout.
 
 ### Command line
 
@@ -147,6 +147,10 @@ The built exe **cannot be run straight from `build\`**: because of uiAccess, Win
 start it unsigned and outside Program Files. Install it with `Install.cmd` from the repository: it
 uses `splitwide\build\splitwide.exe` and builds it if it is missing. Run the commands above from
 the installed copy: `"C:\Program Files\Splitwide\splitwide.exe" --list`.
+
+For debugging, `splitwide\build-dev.cmd` builds `splitwide\build-dev\splitwide.exe` without
+uiAccess. It runs from anywhere (e.g. `--list`, `--diag`, `--layout`), but its picture stays below
+Task View.
 
 ## Gotchas
 
